@@ -55,6 +55,8 @@ function onOpen() {
     .addItem('① 初期設定（最初に1回）', 'setup')
     .addItem('② 毎朝の自動締切をオンにする', 'installDailyTrigger')
     .addItem('今すぐ締切チェックを実行', 'dailyCheck')
+    .addSeparator()
+    .addItem('提出状況を更新（提出者・未提出者）', 'updateSubmissionSheets')
     .addToUi();
 }
 
@@ -228,7 +230,148 @@ function dailyCheck() {
   });
   sheet.getRange(2, COL.STATUS + 1, statuses.length, 1).setValues(statuses);
   try { SpreadsheetApp.getActiveSpreadsheet().toast('締切チェックが終わりました。', '社内投票', 5); } catch (e) {}
+  // 毎朝ついでに提出状況タブも更新する
+  try { updateSubmissionSheets(); } catch (e) {}
 }
+
+// ---------- 提出状況（氏名が載るので管理シートだけに出す。ポータルには出さない） ----------
+const SUBMIT_SHEET_PREFIX = '提出状況_';
+
+/**
+ * 編集用URLがある投票について、フォームの回答を読み、
+ * 「提出状況_投票名」タブに提出者・未提出者を書き出す。
+ * 名簿は、フォームの「氏名」の質問（プルダウン等）の選択肢をそのまま使う。
+ */
+function updateSubmissionSheets() {
+  const { sheet, tz } = getSheet_();
+  const ss = sheet.getParent();
+  const now = new Date();
+  const today = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
+  const last = sheet.getLastRow();
+  if (last < 2) return;
+  const results = [];
+  sheet.getRange(2, 1, last - 1, HEADERS.length).getValues().forEach(r => {
+    const it = rowToItem_(r, tz);
+    const editUrl = String(r[COL.EDIT_URL]).trim();
+    if (!it.name || !editUrl) return;
+    let form;
+    try { form = FormApp.openByUrl(editUrl); } catch (e) { results.push(it.name + '：フォームを開けません（編集権限を確認）'); return; }
+    const nameItem = findNameItem_(form);
+    if (!nameItem) { results.push(it.name + '：氏名の質問がないため対象外'); return; }
+
+    const win = submitWindow_(it, today);
+    const subs = {};
+    form.getResponses().forEach(res => {
+      const ts = res.getTimestamp();
+      const key = toKey_(ts, tz);
+      if ((win.start && key < win.start) || (win.end && key > win.end)) return;
+      const ir = res.getResponseForItem(nameItem.item);
+      const name = ir ? String(ir.getResponse()).trim() : '';
+      if (!name || isHeadingChoice_(name)) return;
+      const s = subs[name] || (subs[name] = { count: 0, last: null });
+      s.count++;
+      if (!s.last || ts > s.last) s.last = ts;
+    });
+    const sum = writeSubmissionSheet_(ss, it, win, nameItem.choices, subs, now, tz);
+    results.push(it.name + '：提出 ' + sum.submitted + '人／未提出 ' + sum.notYet + '人');
+  });
+  try { ss.toast(results.join('\n') || '対象の投票がありません', '提出状況を更新しました', 10); } catch (e) {}
+}
+
+/** 「氏名」「名前」を含むプルダウン／ラジオボタンの質問を探す（最初の1つ） */
+function findNameItem_(form) {
+  const T = FormApp.ItemType;
+  const items = form.getItems();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i], type = item.getType();
+    if (type !== T.LIST && type !== T.MULTIPLE_CHOICE) continue;
+    if (!/氏名|名前/.test(item.getTitle())) continue;
+    const typed = type === T.LIST ? item.asListItem() : item.asMultipleChoiceItem();
+    const choices = typed.getChoices().map(c => String(c.getValue()).trim()).filter(v => v && !isHeadingChoice_(v));
+    return { item: item, choices: choices };
+  }
+  return null;
+}
+
+/** 「あ行」「か行」のような見出し用の選択肢 */
+function isHeadingChoice_(v) {
+  return /^[ぁ-んァ-ヶ]行$/.test(v) || v === '選択';
+}
+
+/**
+ * 提出を数える期間
+ * 毎月：受付中ならその期間、受付時間外なら直前の期間（初回前は初回の期間）
+ * 常時受付：今月の1日〜月末
+ * 1回のみ：開始日〜締切日
+ */
+function submitWindow_(it, today) {
+  if (it.repeat === REPEAT.ALWAYS) {
+    const ym = today.slice(0, 7);
+    return { start: ym + '-01', end: dayIn_(ym, 31), note: '今月分' };
+  }
+  if (it.repeat === REPEAT.MONTHLY) {
+    const p = periodOf_(it, today);
+    if (p.state === 'open') return { start: p.start, end: p.end, note: '受付中' };
+    if (p.state === 'next') {
+      const sd = it.start ? Number(it.start.slice(8)) : 1;
+      const ed = Number(it.end.slice(8));
+      const span = sd > ed ? 1 : 0;
+      const first = it.start || it.end.slice(0, 8) + '01';
+      const pym = addMonth_(p.start.slice(0, 7), -1);
+      const s = dayIn_(pym, sd), e = dayIn_(addMonth_(pym, span), ed);
+      if (s >= first) return { start: s, end: e, note: '前回の受付期間（次回 ' + slash_(p.start) + '〜）' };
+      return { start: p.start, end: p.end, note: '受付前（初回の期間）' };
+    }
+  }
+  return { start: it.start || '', end: it.end || '', note: '' };
+}
+
+/** 1つの投票の提出状況タブを書き直す */
+function writeSubmissionSheet_(ss, it, win, roster, subs, now, tz) {
+  const title = (SUBMIT_SHEET_PREFIX + it.name).replace(/[\[\]*?\/\\:]/g, '').slice(0, 90);
+  const sh = ss.getSheetByName(title) || ss.insertSheet(title);
+  sh.clear();
+
+  const order = n => { const i = roster.indexOf(n); return i < 0 ? 1e9 : i; };
+  const submitted = Object.keys(subs).sort((a, b) => order(a) - order(b) || (a < b ? -1 : 1));
+  const notYet = roster.filter(n => !subs[n]);
+  const split = n => { const m = n.match(/^(.*?)\s*[（(](.*)[）)]\s*$/); return m ? [m[1], m[2]] : [n, '']; };
+  const period = (win.start ? slash4_(win.start) : '（最初から）') + ' 〜 ' + (win.end ? slash4_(win.end) : '');
+
+  sh.getRange(1, 1, 3, 1).setValues([
+    [it.name + '　提出状況'],
+    ['対象期間：' + period + (win.note ? '（' + win.note + '）' : '') + '　／　更新：' + Utilities.formatDate(now, tz, 'yyyy/MM/dd HH:mm')],
+    ['提出 ' + submitted.length + '人　／　未提出 ' + notYet.length + '人　（名簿 ' + roster.length + '人）'],
+  ]);
+  sh.getRange(1, 1).setFontSize(14).setFontWeight('bold');
+  sh.getRange(3, 1).setFontWeight('bold');
+
+  const head = [['未提出者', '部署', '', '提出者', '部署', '回数', '最後に提出した日時']];
+  sh.getRange(5, 1, 1, 7).setValues(head).setFontWeight('bold').setBackground('#1e293b').setFontColor('#ffffff');
+  sh.getRange(5, 3).setBackground(null);
+  const n = Math.max(notYet.length, submitted.length);
+  if (n > 0) {
+    const body = [];
+    for (let i = 0; i < n; i++) {
+      const a = notYet[i] ? split(notYet[i]) : ['', ''];
+      let d = ['', '', '', ''];
+      if (submitted[i]) {
+        const s = subs[submitted[i]], nm = split(submitted[i]);
+        d = [nm[0], roster.indexOf(submitted[i]) < 0 ? (nm[1] || '') + '（名簿にない名前）' : nm[1], s.count, s.last];
+      }
+      body.push([a[0], a[1], ''].concat(d));
+    }
+    sh.getRange(6, 1, n, 7).setValues(body);
+    sh.getRange(6, 7, n, 1).setNumberFormat('yyyy/mm/dd hh:mm');
+    sh.getRange(6, 1, n, 2).setBackground('#fef2f2');
+    sh.getRange(6, 4, n, 4).setBackground('#f0fdf4');
+  }
+  sh.setFrozenRows(5);
+  [140, 70, 24, 140, 70, 50, 150].forEach((w, i) => sh.setColumnWidth(i + 1, w));
+  return { submitted: submitted.length, notYet: notYet.length };
+}
+
+function slash4_(key) { return key.replace(/-/g, '/'); }
 
 function statusLabel_(p, it) {
   switch (p.state) {
