@@ -337,7 +337,9 @@ function buildPage_(items, today) {
     }
     const result = safeUrl_(it.resultUrl);
     const d = descFor_(it, p);
-    return '<article class="card" style="--c:' + typeColor_(it.type) + '">'
+    // ブラウザに「開いた日」を記録するためのキー（毎月の投票は月ごとに別のキー＝月が変わるとリセット）
+    const key = it.repeat === REPEAT.MONTHLY ? it.name + '|' + p.start : (isAlways ? it.name : it.name + '|' + p.end);
+    return '<article class="card" style="--c:' + typeColor_(it.type) + '" data-key="' + esc_(key) + '" data-always="' + (isAlways ? '1' : '0') + '">'
       + '<div class="card-main"><div class="chips">'
       + (it.type ? '<span class="chip">' + esc_(it.type) + '</span>' : '')
       + (it.repeat === REPEAT.MONTHLY ? '<span class="chip sub">' + p.month + '月分</span>' : '')
@@ -347,8 +349,8 @@ function buildPage_(items, today) {
       + (d.rest ? '<p class="desc">' + esc_(d.rest) + '</p>' : '')
       + '<p class="due">' + due
       + (result && it.repeat === REPEAT.MONTHLY ? '<a class="link small" href="' + esc_(result) + '" target="_blank" rel="noopener">これまでの結果</a>' : '')
-      + '</p></div>'
-      + '<a class="btn" href="' + esc_(answerUrl_(it.url)) + '" target="_blank" rel="noopener">' + (isBox(x) ? '送る' : '回答する') + '</a>'
+      + '</p><p class="seen" hidden></p></div>'
+      + '<a class="btn js-open" href="' + esc_(answerUrl_(it.url)) + '" target="_blank" rel="noopener">' + (isBox(x) ? '送る' : '回答する') + '</a>'
       + '</article>';
   };
 
@@ -390,8 +392,34 @@ function buildPage_(items, today) {
     + '<p class="note">' + esc_(CONFIG.PORTAL_NOTE) + '</p>'
     + '<p class="today">' + formatDate_(today, true) + ' 時点</p></header>'
     + sections.join('')
-    + '</main></body></html>';
+    + '<p class="foot">「開きました」の記録は、このブラウザの中だけに保存されます（会社には送られません）。</p>'
+    + '</main><script>' + PAGE_JS + '</script></body></html>';
 }
+
+/**
+ * 「回答する」を押した日を、そのブラウザの localStorage にだけ記録して表示する
+ * （フォームを実際に送信したかどうかはポータルからは分からないので「開きました」と表示）
+ */
+const PAGE_JS = [
+  '(function(){',
+  'var KEY="votePortal.v1",store={};',
+  'try{store=JSON.parse(localStorage.getItem(KEY)||"{}")||{};}catch(e){return;}',
+  'function save(){try{localStorage.setItem(KEY,JSON.stringify(store));}catch(e){}}',
+  'function md(v){var p=v.split("-");return Number(p[1])+"/"+Number(p[2]);}',
+  'function today(){var d=new Date();return d.getFullYear()+"-"+("0"+(d.getMonth()+1)).slice(-2)+"-"+("0"+d.getDate()).slice(-2);}',
+  'var cut=Date.now()-400*864e5;Object.keys(store).forEach(function(k){if(!(new Date(store[k]).getTime()>=cut))delete store[k];});',
+  'function render(c){var el=c.querySelector(".seen");if(!el)return;var v=store[c.getAttribute("data-key")];',
+  'if(!v){el.hidden=true;el.innerHTML="";c.classList.remove("opened");return;}',
+  'var always=c.getAttribute("data-always")==="1";el.hidden=false;c.classList.add("opened");',
+  'el.innerHTML=(always?"前回 "+md(v)+" に回答ページを開きました":"✓ "+md(v)+" に回答ページを開きました")',
+  '+" <button type=\\"button\\" class=\\"seen-x\\" title=\\"記録を消す\\" aria-label=\\"記録を消す\\">×</button>";}',
+  'Array.prototype.forEach.call(document.querySelectorAll(".card[data-key]"),function(c){render(c);',
+  'c.addEventListener("click",function(ev){var t=ev.target;',
+  'if(t.closest&&t.closest(".js-open")){store[c.getAttribute("data-key")]=today();save();render(c);}',
+  'else if(t.classList&&t.classList.contains("seen-x")){ev.preventDefault();delete store[c.getAttribute("data-key")];save();render(c);}',
+  '});});save();',
+  '})();',
+].join('\n');
 
 const PAGE_CSS = [
   '*{box-sizing:border-box}',
@@ -427,6 +455,10 @@ const PAGE_CSS = [
   '.link{flex:none;font-size:14px;color:#2563eb;font-weight:bold}',
   '.link.small{font-size:13px;font-weight:normal}',
   '.pending{flex:none;font-size:13px;color:#94a3b8}',
+  '.seen{margin:6px 0 0;font-size:13px;font-weight:bold;color:#15803d}',
+  '.seen-x{border:none;background:none;color:#94a3b8;cursor:pointer;font-size:15px;line-height:1;padding:0 4px}',
+  '.seen-x:hover{color:#475569}',
+  '.foot{margin:28px 0 0;color:#94a3b8;font-size:12px}',
   '.empty{color:#64748b;font-size:14px;background:#fff;border:1px dashed #cbd5e1;border-radius:10px;padding:16px;margin:0}',
   '@media (max-width:520px){.card{flex-direction:column;align-items:stretch}.btn{text-align:center}}',
 ].join('');
