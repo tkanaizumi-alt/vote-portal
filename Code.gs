@@ -62,6 +62,7 @@ function onOpen() {
 
 // ---------- 初期設定 ----------
 function setup() {
+  assertAdmin_();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   PropertiesService.getScriptProperties().setProperty('SHEET_ID', ss.getId());
 
@@ -104,6 +105,7 @@ function setup() {
 
 // ---------- フォームを登録 ----------
 function registerForm() {
+  assertAdmin_();
   const ui = SpreadsheetApp.getUi();
   const res = ui.prompt('フォームを登録',
     'GoogleフォームのURLを貼り付けてください。\n（編集画面のURL・回答用URL・forms.gle のどれでもOK）', ui.ButtonSet.OK_CANCEL);
@@ -179,6 +181,7 @@ function inspectForm_(url) {
 
 // ---------- 毎朝の自動締切 ----------
 function installDailyTrigger() {
+  assertAdmin_();
   ScriptApp.getProjectTriggers()
     .filter(t => t.getHandlerFunction() === 'dailyCheck')
     .forEach(t => ScriptApp.deleteTrigger(t));
@@ -231,7 +234,7 @@ function dailyCheck() {
   sheet.getRange(2, COL.STATUS + 1, statuses.length, 1).setValues(statuses);
   try { SpreadsheetApp.getActiveSpreadsheet().toast('締切チェックが終わりました。', '社内投票', 5); } catch (e) {}
   // 毎朝ついでに提出状況タブも更新する
-  try { updateSubmissionSheets(); } catch (e) {}
+  try { updateSubmissionSheets_(); } catch (e) {}
 }
 
 // ---------- 提出状況（氏名が載るので管理シートだけに出す。ポータルには出さない） ----------
@@ -243,6 +246,11 @@ const SUBMIT_SHEET_PREFIX = '提出状況_';
  * 名簿は、フォームの「氏名」の質問（プルダウン等）の選択肢をそのまま使う。
  */
 function updateSubmissionSheets() {
+  assertAdmin_();
+  updateSubmissionSheets_();
+}
+
+function updateSubmissionSheets_() {
   const { sheet, tz } = getSheet_();
   const ss = sheet.getParent();
   const now = new Date();
@@ -260,22 +268,98 @@ function updateSubmissionSheets() {
     if (!nameItem) { results.push(it.name + '：氏名の質問がないため対象外'); return; }
 
     const win = submitWindow_(it, today);
-    const subs = {};
-    form.getResponses().forEach(res => {
-      const ts = res.getTimestamp();
-      const key = toKey_(ts, tz);
-      if ((win.start && key < win.start) || (win.end && key > win.end)) return;
-      const ir = res.getResponseForItem(nameItem.item);
-      const name = ir ? String(ir.getResponse()).trim() : '';
-      if (!name || isHeadingChoice_(name)) return;
-      const s = subs[name] || (subs[name] = { count: 0, last: null });
-      s.count++;
-      if (!s.last || ts > s.last) s.last = ts;
-    });
+    const subs = collectSubs_(form, nameItem, win, tz);
     const sum = writeSubmissionSheet_(ss, it, win, nameItem.choices, subs, now, tz);
     results.push(it.name + '：提出 ' + sum.submitted + '人／未提出 ' + sum.notYet + '人');
   });
   try { ss.toast(results.join('\n') || '対象の投票がありません', '提出状況を更新しました', 10); } catch (e) {}
+}
+
+/** 期間内の回答を氏名ごとに数える → { 氏名: { count, last(Date) } } */
+function collectSubs_(form, nameItem, win, tz) {
+  const subs = {};
+  form.getResponses().forEach(res => {
+    const ts = res.getTimestamp();
+    const key = toKey_(ts, tz);
+    if ((win.start && key < win.start) || (win.end && key > win.end)) return;
+    const ir = res.getResponseForItem(nameItem.item);
+    const name = ir ? String(ir.getResponse()).trim() : '';
+    if (!name || isHeadingChoice_(name)) return;
+    const s = subs[name] || (subs[name] = { count: 0, last: null });
+    s.count++;
+    if (!s.last || ts > s.last) s.last = ts;
+  });
+  return subs;
+}
+
+// ---------- ポータルの「提出したか確かめる」から呼ぶ（誰でも呼べる） ----------
+// 返すのは「名簿（フォームの選択肢と同じもの）」「その人が出したか」「人数」だけ。未提出者の一覧は返さない。
+
+function getRoster(voteName) {
+  const v = findVote_(voteName);
+  if (!v.ok) return v;
+  return { ok: true, names: v.nameItem.choices };
+}
+
+function getSubmitStatus(voteName, person) {
+  const v = findVote_(voteName);
+  if (!v.ok) return v;
+  person = String(person || '').trim();
+  if (v.nameItem.choices.indexOf(person) < 0) return { ok: false, message: '名簿にない名前です。' };
+
+  // 同じ投票への問い合わせが続いても速いように、集計結果を1分だけ覚えておく
+  const cache = CacheService.getScriptCache();
+  const ckey = 'subs|' + v.it.name + '|' + v.win.start + '|' + v.win.end;
+  let data = null;
+  try { data = JSON.parse(cache.get(ckey) || 'null'); } catch (e) {}
+  if (!data) {
+    const subs = collectSubs_(v.form, v.nameItem, v.win, v.tz);
+    data = {};
+    Object.keys(subs).forEach(n => {
+      data[n] = { count: subs[n].count, last: Utilities.formatDate(subs[n].last, v.tz, 'M/d H:mm') };
+    });
+    try { cache.put(ckey, JSON.stringify(data), 60); } catch (e) {}
+  }
+  const s = data[person];
+  const done = v.nameItem.choices.filter(n => data[n]).length;
+  const period = (v.win.start ? slash_(v.win.start) : '') + '〜' + (v.win.end ? slash_(v.win.end) : '');
+  return {
+    ok: true,
+    submitted: !!s,
+    count: s ? s.count : 0,
+    last: s ? s.last : '',
+    period: period,
+    done: done,
+    total: v.nameItem.choices.length,
+  };
+}
+
+/** 投票名から、フォーム・氏名の質問・数える期間を探す */
+function findVote_(voteName) {
+  const { sheet, tz } = getSheet_();
+  const last = sheet.getLastRow();
+  const rows = last < 2 ? [] : sheet.getRange(2, 1, last - 1, HEADERS.length).getValues();
+  const r = rows.find(row => String(row[COL.NAME]).trim() === String(voteName || '').trim());
+  if (!r) return { ok: false, message: 'この投票は見つかりませんでした。' };
+  const editUrl = String(r[COL.EDIT_URL]).trim();
+  if (!editUrl) return { ok: false, message: 'この投票は提出状況を確認できません。' };
+  let form;
+  try { form = FormApp.openByUrl(editUrl); } catch (e) { return { ok: false, message: '今は確認できません。' }; }
+  const nameItem = findNameItem_(form);
+  if (!nameItem) return { ok: false, message: 'この投票は氏名を集めていないため確認できません。' };
+  const it = rowToItem_(r, tz);
+  const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  return { ok: true, it: it, form: form, nameItem: nameItem, win: submitWindow_(it, today), tz: tz };
+}
+
+/**
+ * 管理用の操作は、会社のアカウントでログインして管理シートから実行したときだけ動かす。
+ * （公開ページからは、どの関数でも呼べてしまうため。ログインしていない人はメールアドレスが空になる）
+ */
+function assertAdmin_() {
+  let email = '';
+  try { email = Session.getActiveUser().getEmail(); } catch (e) {}
+  if (!email) throw new Error('この操作は、管理シートのメニューから実行してください。');
 }
 
 /** 「氏名」「名前」を含むプルダウン／ラジオボタンの質問を探す（最初の1つ） */
@@ -392,7 +476,10 @@ function doGet() {
   const values = last < 2 ? [] : sheet.getRange(2, 1, last - 1, HEADERS.length).getValues();
   const items = values.map(r => rowToItem_(r, tz));
 
-  return HtmlService.createHtmlOutput(buildPage_(items, today))
+  // 「提出状況_投票名」タブがある投票（＝氏名を集めている投票）だけ、確認欄を出す
+  const ss = sheet.getParent();
+  const checkable = items.filter(it => it.name && ss.getSheetByName((SUBMIT_SHEET_PREFIX + it.name).replace(/[\[\]*?\/\\:]/g, '').slice(0, 90))).map(it => it.name);
+  return HtmlService.createHtmlOutput(buildPage_(items, today, checkable))
     .setTitle(CONFIG.PORTAL_TITLE)
     .addMetaTag('viewport', 'width=device-width, initial-scale=1')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
@@ -451,7 +538,8 @@ function periodOf_(it, today) {
 }
 
 /** 一覧ページのHTMLを作る（シートに依存しない部分） */
-function buildPage_(items, today) {
+function buildPage_(items, today, checkable) {
+  checkable = checkable || [];
   const list = items
     .filter(it => it.name && safeUrl_(it.url))
     .map(it => ({ it: it, p: periodOf_(it, today) }));
@@ -492,7 +580,11 @@ function buildPage_(items, today) {
       + (d.rest ? '<p class="desc">' + esc_(d.rest) + '</p>' : '')
       + '<p class="due">' + due
       + (result && it.repeat === REPEAT.MONTHLY ? '<a class="link small" href="' + esc_(result) + '" target="_blank" rel="noopener">これまでの結果</a>' : '')
-      + '</p><p class="seen" hidden></p></div>'
+      + '</p><p class="seen" hidden></p>'
+      + (checkable.indexOf(it.name) >= 0 && !isBox(x)
+        ? '<details class="check" data-vote="' + esc_(it.name) + '"><summary>提出したか確かめる</summary><div class="check-body"></div></details>'
+        : '')
+      + '</div>'
       + '<a class="btn js-open" href="' + esc_(answerUrl_(it.url)) + '" target="_blank" rel="noopener">' + (isBox(x) ? '送る' : '回答する') + '</a>'
       + '</article>';
   };
@@ -535,8 +627,8 @@ function buildPage_(items, today) {
     + '<p class="note">' + esc_(CONFIG.PORTAL_NOTE) + '</p>'
     + '<p class="today">' + formatDate_(today, true) + ' 時点</p></header>'
     + sections.join('')
-    + '<p class="foot">「開きました」の記録は、このブラウザの中だけに保存されます（会社には送られません）。</p>'
-    + '</main><script>' + PAGE_JS + '</script></body></html>';
+    + '<p class="foot">「開きました」の記録と、「提出したか確かめる」で最後に選んだ氏名は、このブラウザの中だけに保存されます。</p>'
+    + '</main><script>' + PAGE_JS + '\n' + CHECK_JS + '</script></body></html>';
 }
 
 /**
@@ -563,6 +655,70 @@ const PAGE_JS = [
   '});});save();',
   '})();',
 ].join('\n');
+
+/**
+ * 「提出したか確かめる」：開いたときに名簿を読み込み、氏名を選ぶとサーバーに問い合わせる。
+ * 最後に選んだ氏名はこのブラウザに覚えておき、次から自動で確認する。
+ */
+const CHECK_JS = `
+(function(){
+  var ME_KEY = "votePortal.me";
+  function getMe(){ try { return localStorage.getItem(ME_KEY) || ""; } catch (e) { return ""; } }
+  function setMe(n){ try { if (n) { localStorage.setItem(ME_KEY, n); } else { localStorage.removeItem(ME_KEY); } } catch (e) {} }
+  var hasRun = !!(window.google && google.script && google.script.run);
+  Array.prototype.forEach.call(document.querySelectorAll("details.check"), function(d){
+    var vote = d.getAttribute("data-vote"), body = d.querySelector(".check-body"), loaded = false;
+    d.addEventListener("toggle", function(){
+      if (!d.open || loaded) return;
+      loaded = true;
+      if (!hasRun) { body.textContent = "この画面では確認できません。"; return; }
+      body.textContent = "名簿を読み込んでいます…";
+      google.script.run.withSuccessHandler(function(r){
+        if (!r || !r.ok) { body.textContent = (r && r.message) || "確認できませんでした。"; return; }
+        var sel = document.createElement("select");
+        var first = document.createElement("option");
+        first.value = ""; first.textContent = "ご自身の氏名を選んでください";
+        sel.appendChild(first);
+        r.names.forEach(function(n){
+          var o = document.createElement("option"); o.value = n; o.textContent = n; sel.appendChild(o);
+        });
+        var out = document.createElement("p"); out.className = "check-out";
+        body.innerHTML = ""; body.appendChild(sel); body.appendChild(out);
+        function check(){
+          var n = sel.value;
+          setMe(n);
+          if (!n) { out.className = "check-out"; out.textContent = ""; return; }
+          out.className = "check-out"; out.textContent = "確認しています…";
+          google.script.run.withSuccessHandler(function(s){
+            // 矢印キーで選び直したときなど、古い問い合わせの答えは表示しない
+            if (sel.value !== n) return;
+            if (!s || !s.ok) { out.className = "check-out"; out.textContent = (s && s.message) || "確認できませんでした。"; return; }
+            var main = document.createElement("span");
+            if (s.submitted) {
+              out.className = "check-out done";
+              main.textContent = "✓ 提出済みです（" + s.last + (s.count > 1 ? "、" + s.count + "回" : "") + "）";
+            } else {
+              out.className = "check-out yet";
+              main.textContent = "まだ提出していません。";
+            }
+            var sub = document.createElement("small");
+            sub.textContent = "対象期間 " + s.period + "／全体の提出 " + s.done + "人・" + s.total + "人中";
+            out.innerHTML = ""; out.appendChild(main); out.appendChild(sub);
+          }).withFailureHandler(function(){
+            if (sel.value !== n) return;
+            out.className = "check-out"; out.textContent = "確認できませんでした。少し時間をおいてもう一度お試しください。";
+          }).getSubmitStatus(vote, n);
+        }
+        sel.addEventListener("change", check);
+        var me = getMe();
+        if (me && r.names.indexOf(me) >= 0) { sel.value = me; check(); }
+      }).withFailureHandler(function(){
+        body.textContent = "名簿を読み込めませんでした。少し時間をおいてもう一度お試しください。";
+      }).getRoster(vote);
+    });
+  });
+})();
+`;
 
 const PAGE_CSS = [
   '*{box-sizing:border-box}',
@@ -599,6 +755,14 @@ const PAGE_CSS = [
   '.link.small{font-size:13px;font-weight:normal}',
   '.pending{flex:none;font-size:13px;color:#94a3b8}',
   '.seen{margin:6px 0 0;font-size:13px;font-weight:bold;color:#15803d}',
+  '.check{margin-top:8px;font-size:13px}',
+  '.check summary{cursor:pointer;color:#2563eb;width:fit-content}',
+  '.check-body{margin-top:8px}',
+  '.check-body select{font:inherit;font-size:14px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;max-width:100%}',
+  '.check-out{margin:8px 0 0;color:#334155}',
+  '.check-out.done{color:#15803d;font-weight:bold}',
+  '.check-out.yet{color:#b45309;font-weight:bold}',
+  '.check-out small{display:block;font-weight:normal;color:#64748b;margin-top:2px}',
   '.seen-x{border:none;background:none;color:#94a3b8;cursor:pointer;font-size:15px;line-height:1;padding:0 4px}',
   '.seen-x:hover{color:#475569}',
   '.foot{margin:28px 0 0;color:#94a3b8;font-size:12px}',
