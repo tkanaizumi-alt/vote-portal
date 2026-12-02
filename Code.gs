@@ -293,7 +293,7 @@ function collectSubs_(form, nameItem, win, tz) {
 }
 
 // ---------- ポータルの「提出したか確かめる」から呼ぶ（誰でも呼べる） ----------
-// 返すのは「名簿（フォームの選択肢と同じもの）」「その人が出したか」「人数」だけ。未提出者の一覧は返さない。
+// 返すのは「名簿（フォームの選択肢と同じもの）」と「その人が出したか」だけ。人数や未提出者の一覧は返さない。
 
 function getRoster(voteName) {
   const v = findVote_(voteName);
@@ -321,7 +321,6 @@ function getSubmitStatus(voteName, person) {
     try { cache.put(ckey, JSON.stringify(data), 60); } catch (e) {}
   }
   const s = data[person];
-  const done = v.nameItem.choices.filter(n => data[n]).length;
   const period = (v.win.start ? slash_(v.win.start) : '') + '〜' + (v.win.end ? slash_(v.win.end) : '');
   return {
     ok: true,
@@ -329,8 +328,6 @@ function getSubmitStatus(voteName, person) {
     count: s ? s.count : 0,
     last: s ? s.last : '',
     period: period,
-    done: done,
-    total: v.nameItem.choices.length,
   };
 }
 
@@ -702,7 +699,7 @@ const CHECK_JS = `
               main.textContent = "まだ提出していません。";
             }
             var sub = document.createElement("small");
-            sub.textContent = "対象期間 " + s.period + "／全体の提出 " + s.done + "人・" + s.total + "人中";
+            sub.textContent = "対象期間 " + s.period;
             out.innerHTML = ""; out.appendChild(main); out.appendChild(sub);
           }).withFailureHandler(function(){
             if (sel.value !== n) return;
