@@ -565,24 +565,20 @@ function buildPage_(items, today, checkable) {
     }
     const result = safeUrl_(it.resultUrl);
     const d = descFor_(it, p);
-    // ブラウザに「開いた日」を記録するためのキー（毎月の投票は月ごとに別のキー＝月が変わるとリセット）
-    const key = it.repeat === REPEAT.MONTHLY ? it.name + '|' + p.start : (isAlways ? it.name : it.name + '|' + p.end);
-    return '<article class="card" style="--c:' + typeColor_(it.type) + '" data-key="' + esc_(key) + '" data-always="' + (isAlways ? '1' : '0') + '">'
-      + '<div class="card-main"><div class="chips">'
-      + (it.type ? '<span class="chip">' + esc_(it.type) + '</span>' : '')
-      + (it.repeat === REPEAT.MONTHLY ? '<span class="chip sub">' + p.month + '月分</span>' : '')
-      + '</div>'
+    // 種類はカード左の色だけで表す（種類名や「12月分」のラベルは出さない）
+    return '<article class="card" style="--c:' + typeColor_(it.type) + '">'
+      + '<div class="card-main">'
       + '<h3>' + esc_(it.name) + '</h3>'
       + (d.theme ? '<p class="theme"><span>' + p.month + '月のテーマ</span>' + esc_(d.theme) + '</p>' : '')
       + (d.rest ? '<p class="desc">' + esc_(d.rest) + '</p>' : '')
       + '<p class="due">' + due
       + (result && it.repeat === REPEAT.MONTHLY ? '<a class="link small" href="' + esc_(result) + '" target="_blank" rel="noopener">これまでの結果</a>' : '')
-      + '</p><p class="seen" hidden></p>'
+      + '</p>'
       + (checkable.indexOf(it.name) >= 0 && !isBox(x)
         ? '<details class="check" data-vote="' + esc_(it.name) + '"><summary>提出したか確かめる</summary><div class="check-body"></div></details>'
         : '')
       + '</div>'
-      + '<a class="btn js-open" href="' + esc_(answerUrl_(it.url)) + '" target="_blank" rel="noopener">' + (isBox(x) ? '送る' : '回答する') + '</a>'
+      + '<a class="btn" href="' + esc_(answerUrl_(it.url)) + '" target="_blank" rel="noopener">' + (isBox(x) ? '送る' : '回答する') + '</a>'
       + '</article>';
   };
 
@@ -624,34 +620,9 @@ function buildPage_(items, today, checkable) {
     + '<p class="note">' + esc_(CONFIG.PORTAL_NOTE) + '</p>'
     + '<p class="today">' + formatDate_(today, true) + ' 時点</p></header>'
     + sections.join('')
-    + '<p class="foot">「開きました」の記録と、「提出したか確かめる」で最後に選んだ氏名は、このブラウザの中だけに保存されます。</p>'
-    + '</main><script>' + PAGE_JS + '\n' + CHECK_JS + '</script></body></html>';
+    + '<p class="foot">「提出したか確かめる」で最後に選んだ氏名は、このブラウザの中だけに保存されます。</p>'
+    + '</main><script>' + CHECK_JS + '</script></body></html>';
 }
-
-/**
- * 「回答する」を押した日を、そのブラウザの localStorage にだけ記録して表示する
- * （フォームを実際に送信したかどうかはポータルからは分からないので「開きました」と表示）
- */
-const PAGE_JS = [
-  '(function(){',
-  'var KEY="votePortal.v1",store={};',
-  'try{store=JSON.parse(localStorage.getItem(KEY)||"{}")||{};}catch(e){return;}',
-  'function save(){try{localStorage.setItem(KEY,JSON.stringify(store));}catch(e){}}',
-  'function md(v){var p=v.split("-");return Number(p[1])+"/"+Number(p[2]);}',
-  'function today(){var d=new Date();return d.getFullYear()+"-"+("0"+(d.getMonth()+1)).slice(-2)+"-"+("0"+d.getDate()).slice(-2);}',
-  'var cut=Date.now()-400*864e5;Object.keys(store).forEach(function(k){if(!(new Date(store[k]).getTime()>=cut))delete store[k];});',
-  'function render(c){var el=c.querySelector(".seen");if(!el)return;var v=store[c.getAttribute("data-key")];',
-  'if(!v){el.hidden=true;el.innerHTML="";c.classList.remove("opened");return;}',
-  'var always=c.getAttribute("data-always")==="1";el.hidden=false;c.classList.add("opened");',
-  'el.innerHTML=(always?"前回 "+md(v)+" に回答ページを開きました":"✓ "+md(v)+" に回答ページを開きました")',
-  '+" <button type=\\"button\\" class=\\"seen-x\\" title=\\"記録を消す\\" aria-label=\\"記録を消す\\">×</button>";}',
-  'Array.prototype.forEach.call(document.querySelectorAll(".card[data-key]"),function(c){render(c);',
-  'c.addEventListener("click",function(ev){var t=ev.target;',
-  'if(t.closest&&t.closest(".js-open")){store[c.getAttribute("data-key")]=today();save();render(c);}',
-  'else if(t.classList&&t.classList.contains("seen-x")){ev.preventDefault();delete store[c.getAttribute("data-key")];save();render(c);}',
-  '});});save();',
-  '})();',
-].join('\n');
 
 /**
  * 「提出したか確かめる」：開いたときに名簿を読み込み、氏名を選ぶとサーバーに問い合わせる。
@@ -729,9 +700,6 @@ const PAGE_CSS = [
   '.count{font-size:12px;font-weight:normal;background:#e2e8f0;color:#334155;border-radius:999px;padding:1px 10px}',
   '.card{display:flex;align-items:center;gap:16px;background:#fff;border:1px solid #e2e8f0;border-left:6px solid var(--c);border-radius:10px;padding:16px;margin-bottom:12px}',
   '.card-main{flex:1;min-width:0}',
-  '.chips{display:flex;gap:6px;margin-bottom:6px}',
-  '.chip{display:inline-block;font-size:12px;font-weight:bold;color:var(--c);border:1px solid var(--c);border-radius:999px;padding:0 10px}',
-  '.chip.sub{color:#334155;border-color:#cbd5e1;background:#f1f5f9}',
   'h3{font-size:17px;margin:0 0 4px;word-break:break-word}',
   '.desc{margin:0 0 6px;color:#475569;font-size:14px}',
   '.theme{margin:2px 0 8px;font-size:16px;font-weight:bold;color:#0f172a}',
@@ -751,7 +719,6 @@ const PAGE_CSS = [
   '.link{flex:none;font-size:14px;color:#2563eb;font-weight:bold}',
   '.link.small{font-size:13px;font-weight:normal}',
   '.pending{flex:none;font-size:13px;color:#94a3b8}',
-  '.seen{margin:6px 0 0;font-size:13px;font-weight:bold;color:#15803d}',
   '.check{margin-top:8px;font-size:13px}',
   '.check summary{cursor:pointer;color:#2563eb;width:fit-content}',
   '.check-body{margin-top:8px}',
@@ -760,8 +727,6 @@ const PAGE_CSS = [
   '.check-out.done{color:#15803d;font-weight:bold}',
   '.check-out.yet{color:#b45309;font-weight:bold}',
   '.check-out small{display:block;font-weight:normal;color:#64748b;margin-top:2px}',
-  '.seen-x{border:none;background:none;color:#94a3b8;cursor:pointer;font-size:15px;line-height:1;padding:0 4px}',
-  '.seen-x:hover{color:#475569}',
   '.foot{margin:28px 0 0;color:#94a3b8;font-size:12px}',
   '.empty{color:#64748b;font-size:14px;background:#fff;border:1px dashed #cbd5e1;border-radius:10px;padding:16px;margin:0}',
   '@media (max-width:520px){.card{flex-direction:column;align-items:stretch}.btn{text-align:center}}',
